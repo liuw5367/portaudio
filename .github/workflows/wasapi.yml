@@ -68,9 +68,13 @@ jobs:
           machine = struct.unpack_from("<H", data, pe + 4)[0]
           assert machine == {"ia32": 0x14c, "x64": 0x8664}[arch]
           assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == os.environ["SOURCE_REV"]
-          project = pathlib.Path("build/portaudio.vcxproj").read_text(encoding="utf-8-sig")
-          sources = [line for line in project.splitlines() if "<ClCompile Include=" in line and "hostapi" in line.lower()]
-          assert sources and all("wasapi" in s.lower() for s in sources), sources
+          # 通用注册表和 skeleton 源文件也会参与编译，后端启用状态由生成的宏决定。
+          options = (out / "options_cmake.h").read_text().splitlines()
+          for backend in ("ASIO", "DS", "WMME", "WASAPI", "WDMKS"):
+              flag = f"#define PA_USE_{backend} {int(backend == 'WASAPI')}"
+              assert flag in options, flag
+          cache = pathlib.Path("build/CMakeCache.txt").read_text().splitlines()
+          assert "PA_USE_WDMKS_DEVICE_INFO:BOOL=OFF" in cache
 
           pa = c.CDLL(str(path.resolve()))
           for name in ("Initialize Terminate GetErrorText GetHostApiCount GetHostApiInfo "
