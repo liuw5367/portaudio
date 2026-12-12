@@ -1,0 +1,105 @@
+name: Windows WASAPI DLL
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: WASAPI ${{ matrix.arch }}
+    runs-on: windows-2022
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: ia32
+            target: Win32
+            cpu: x86
+          - arch: x64
+            target: x64
+            cpu: x64
+    env:
+      # 固定上游 v19.7.0，避免默认分支更新改变构建输入。
+      SOURCE_REV: 147dd722548358763a8b649b3e4b41dfffbcfbb6
+      DLL_NAME: portaudio_${{ matrix.cpu }}.dll
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: PortAudio/portaudio
+          ref: ${{ env.SOURCE_REV }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.cpu }}
+      - name: Build shared library
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A ${{ matrix.target }} `
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 `
+            -DPA_BUILD_STATIC=OFF -DPA_BUILD_SHARED=ON -DPA_DLL_LINK_WITH_STATIC_RUNTIME=ON `
+            -DPA_USE_WASAPI=ON -DPA_USE_ASIO=OFF -DPA_USE_DS=OFF -DPA_USE_WMME=OFF `
+            -DPA_USE_WDMKS=OFF -DPA_USE_WDMKS_DEVICE_INFO=OFF
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target portaudio
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory dist
+          Copy-Item "build/Release/$env:DLL_NAME" dist
+          Copy-Item LICENSE.txt,build/options_cmake.h dist
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dump = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          foreach ($mode in 'headers','dependents','exports') {
+            & $dump.FullName "/$mode" "dist/$env:DLL_NAME" > "dist/$mode.txt"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Check architecture, exports and native initialization
+        shell: python
+        run: |
+          import ctypes as c
+          import hashlib, json, os, pathlib, struct, subprocess
+
+          out = pathlib.Path("dist")
+          path = out / os.environ["DLL_NAME"]
+          data = path.read_bytes()
+          arch = "${{ matrix.arch }}"
+          pe = struct.unpack_from("<I", data, 0x3c)[0]
+          machine = struct.unpack_from("<H", data, pe + 4)[0]
+          assert machine == {"ia32": 0x14c, "x64": 0x8664}[arch]
+          assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == os.environ["SOURCE_REV"]
+          project = pathlib.Path("build/portaudio.vcxproj").read_text(encoding="utf-8-sig")
+          sources = [line for line in project.splitlines() if "<ClCompile Include=" in line and "hostapi" in line.lower()]
+          assert sources and all("wasapi" in s.lower() for s in sources), sources
+
+          pa = c.CDLL(str(path.resolve()))
+          for name in ("Initialize Terminate GetErrorText GetHostApiCount GetHostApiInfo "
+                       "HostApiTypeIdToHostApiIndex HostApiDeviceIndexToDeviceIndex GetDeviceInfo "
+                       "OpenStream StartStream IsStreamActive StopStream AbortStream CloseStream").split():
+              getattr(pa, "Pa_" + name)
+          pa.Pa_GetVersionText.restype = c.c_char_p
+          version = pa.Pa_GetVersionText().decode()
+          status = pa.Pa_Initialize()
+          assert status == 0, status
+          try:
+              count = pa.Pa_GetHostApiCount()
+              wasapi = pa.Pa_HostApiTypeIdToHostApiIndex(13)
+              # 无声卡的托管环境可能没有可用后端，仍须验证实际编译源和 DLL 加载。
+              assert count == 0 or (count == 1 and wasapi == 0), (count, wasapi)
+              devices = pa.Pa_GetDeviceCount()
+              assert devices >= 0, devices
+          finally:
+              assert pa.Pa_Terminate() == 0
+          digest = hashlib.sha256(data).hexdigest()
+          metadata = dict(arch=arch, version=version, revision=os.environ["SOURCE_REV"],
+                          runner=os.getenv("ImageVersion"), backend="WASAPI",
+                          hostCount=count, wasapiIndex=wasapi, deviceCount=devices, sha256=digest)
+          print(metadata)
+          (out / "build-info.json").write_text(json.dumps(metadata, indent=2))
+          (out / "sha256.txt").write_text(f"{digest}  {path.name}\n")
+      - uses: actions/upload-artifact@v6
+        with:
+          name: portaudio-v19.7.0-wasapi-win32-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
